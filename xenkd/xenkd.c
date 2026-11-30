@@ -312,9 +312,12 @@ XenKdInitializeController(__in PKDNET_SHARED_DATA KdNet) {
     for (Index = 0; Index < XENKD_TX_BUFFERS; Index++)
         Adapter->Tx[Index].InUse = FALSE;
 
+    // KDNET picks this module by class and vendor (kd_08_5853.dll), so this only catches a misplaced DLL. The device ID
+    // is deliberately not checked: xenkd never touches the device, which only has to get this module loaded, so any
+    // device of this class and vendor can be used (Enable-XenKd.ps1 -DeviceId).
     if (Adapter->KdNet->Device->VendorID != PCI_VENDOR_ID_XEN ||
-        Adapter->KdNet->Device->DeviceID != PCI_DEVICE_ID_XENKD)
-        return XenKdFail(STATUS_NO_SUCH_DEVICE, L"xenkd: not the xenkd PCI device");
+        Adapter->KdNet->Device->BaseClass != XENKD_PCI_BASE_CLASS)
+        return XenKdFail(STATUS_NO_SUCH_DEVICE, L"xenkd: not a 5853 class 08 PCI device");
 
     Status = XenKdInitializeShm(Adapter);
     if (!NT_SUCCESS(Status))

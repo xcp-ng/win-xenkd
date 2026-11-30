@@ -3,9 +3,9 @@
     Enables kernel debugging through the xenkd device.
 
 .DESCRIPTION
-    Finds the xenkd PCI device (5853:c201), installs its DLL (kd_<class>_5853.dll) from the current directory into
-    System32 if it's there (otherwise it must already be installed), and points the kernel debugger at the device.
-    Takes effect after a reboot.
+    Finds the xenkd PCI device (5853:c201, or the one given by -DeviceId), installs its DLL (kd_<class>_5853.dll) from
+    the current directory into System32 if it's there (otherwise it must already be installed), and points the kernel
+    debugger at the device. Takes effect after a reboot.
 
 .PARAMETER HostIp
     The debugger's address as the guest sees it, on the private network it shares with the dom0 bridge: the bridge's
@@ -32,6 +32,11 @@
 .PARAMETER IoPort
     Rendezvous I/O port: the bridge's --io-port. All four bytes must be reserved in guest ACPI and unused by other
     virtual hardware.
+
+.PARAMETER DeviceId
+    PCI device ID (vendor 5853) to use as the debug device, for taking over another device instead of the xenkd one.
+    The DLL doesn't check it: it only needs KDNET to load it, which depends on the device's class and vendor
+    (kd_08_5853.dll), so the device must have class 08 and vendor 5853.
 
 .PARAMETER Clear
     Turn debugging off and remove the BCD settings this script makes. Nothing else is changed.
@@ -81,6 +86,10 @@ param(
     [ValidateRange(4, 65532)]
     [ValidateScript({ ($_ -band 3) -eq 0 })]
     [int]$IoPort = 0xEC,
+    [Parameter(ParameterSetName = 'Kernel')]
+    [Parameter(ParameterSetName = 'BootDebug')]
+    [ValidatePattern('^(0[xX])?[0-9A-Fa-f]{1,4}$')]
+    [string]$DeviceId = 'C201',
     [Parameter(Mandatory, ParameterSetName = 'Clear')]
     [switch]$Clear,
     [Parameter(Mandatory, ParameterSetName = 'ClearAll')]
@@ -90,7 +99,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $VendorId = '5853'
-$DeviceId = 'C201'
+$DeviceIdHex = ($DeviceId -replace '^0[xX]', '').PadLeft(4, '0').ToUpperInvariant()
 
 function Invoke-Bcdedit {
     [CmdletBinding(SupportsShouldProcess)]
@@ -203,10 +212,10 @@ if ($Clear -or $ClearAll) {
 # Find the debug device. Once KDNET owns it, Windows reports it as reserved for the debugger (code 53), but it's
 # still present, so don't filter on status.
 $device = Get-PnpDevice -PresentOnly | `
-    Where-Object { $_.InstanceId -like "PCI\VEN_$VendorId&DEV_$DeviceId*" } | `
+    Where-Object { $_.InstanceId -like "PCI\VEN_$VendorId&DEV_$DeviceIdHex*" } | `
     Select-Object -First 1
 if ($null -eq $device) {
-    throw "No PCI device $VendorId`:$DeviceId found. Is the xenkd device attached to this VM?"
+    throw "No PCI device $VendorId`:$DeviceIdHex found. Is the xenkd device attached to this VM?"
 }
 Write-Host "Found $($device.FriendlyName) ($($device.InstanceId)), status $($device.Status)"
 

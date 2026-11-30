@@ -63,7 +63,9 @@ register protocol and default port are unchanged.
 - For speed, PyPy3 instead of CPython: it runs the bridge 1.6 to 1.9 times as fast (see the table at the top), and
   bundles CFFI. PyPy3 7.3.23 is the last release that runs on EL7-based dom0s.
 - A 64-bit Windows HVM guest with the **xenkd PCI device** (vendor `5853`, device `C201`) attached. KDNET picks its
-  extensibility module by PCI vendor ID, and xenkd checks that it was loaded for this device.
+  extensibility module by PCI class and vendor ID (`kd_08_5853.dll`), and xenkd checks only those two. It never touches
+  the device, so any device of class `08` and vendor `5853` will do: pass `-DeviceId <hex>` to `Enable-XenKd.ps1` to
+  use another one. Another class or vendor needs the DLL renamed (and the `.def` and project's `TargetName` changed).
 - To build: Visual Studio with the WDK.
 
 ## Building
@@ -101,6 +103,7 @@ port when the guest boots, and continue (`g`) at the winload break.
 | `-Key`        | random         | KDNET encryption key                                                     |
 | `-TargetIp`   | `169.254.0.2`  | The guest's address on the debug link (the bridge's `--guest-ip`)        |
 | `-IoPort`     | `0xEC`         | Rendezvous I/O port; must match the bridge's `--io-port`                 |
+| `-DeviceId`   | `C201`         | PCI device ID (vendor `5853`) to use as the debug device                 |
 | `-BootDebug`  |                | Also debug bootmgr/winload over serial (needed for the test-signed DLL)  |
 | `-ComPort`    | `1`            | The serial port for `-BootDebug`                                         |
 | `-BaudRate`   | `115200`       | The serial port for `-BootDebug`                                         |

@@ -10,8 +10,9 @@
 
 #include "xenkd_shm.h"
 
+// The vendor and base class in the DLL's name, kd_08_5853.dll: what KDNET picks the module by.
 #define PCI_VENDOR_ID_XEN 0x5853
-#define PCI_DEVICE_ID_XENKD 0xC201
+#define XENKD_PCI_BASE_CLASS 0x08
 
 // Rendezvous v1: write a 32-bit PFN (all ones detaches), read the accepted PFN (all ones if detached).
 // Keep in sync with DEFAULT_IO_PORT in the bridge.
