@@ -1083,7 +1083,7 @@ class UdpProxy:
             ip = socket.inet_aton(socket.gethostbyname(args.debugger[0]))
         except OSError as e:
             raise SystemExit("bad debugger address %s: %s" % (args.debugger[0], e))
-        self.debugger: Address = socket.inet_ntoa(ip), args.debugger[1]
+        self.debugger: Address = (socket.inet_ntoa(ip), args.debugger[1])
         self.refused = DropCounter("the debugger isn't listening")
 
     def open_socket(self) -> None:
