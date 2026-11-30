@@ -156,6 +156,38 @@ before they reach the bridge or the guest.
 | `--fast`                     |                            | Spin while frames flow (see Limitations)                 |
 | `-v`, `--verbose`            |                            | Log every frame                                          |
 
+### When dom0 can't reach the debugger
+
+If you reach dom0 over ssh or a VPN, but dom0 can't connect back to you, [scripts/xenkd-relay.py](scripts/xenkd-relay.py)
+carries the bridge's UDP over the ssh session. ssh can't forward UDP, and a plain TCP forward would lose the datagram
+boundaries: the relay frames each datagram (two bytes of length, then the datagram) and sends the frames over ssh's stdin
+and stdout. It needs no port forwarding, and is written for Python 3.6 on both ends (stdlib only), Windows included.
+
+```
+debug host                                          dom0
+WinDbg ── UDP ── relay client ══ ssh (stdio) ══ relay server ── UDP ── xenkd-bridge.py
+```
+
+Copy `xenkd-relay.py` to dom0 (with LF endings), then on the debug host, with WinDbg listening on `<port>` as above:
+
+```
+python xenkd-relay.py client 127.0.0.1:<port> -- ssh root@dom0 python3 /root/xenkd-relay.py server
+```
+
+The client starts whatever follows `--`, which can be any ssh command (an identity file, a jump host...), and uses its
+stdin and stdout as the stream. Its stderr shows both relays' logs. The bridge, in dom0, takes the relay's loopback
+address as its debugger. It needs `--local-port`, as its own socket would take the relay's port by default:
+
+```
+xenkd-bridge.py <domain> 127.0.0.1:5365 --local-port <port>
+```
+
+`5365` is the relay server's `--listen` default. The client sends to WinDbg from UDP port `<port>` plus one, which
+`--local-port` on the client changes. Keep it fixed so that WinDbg sees a restarted relay at the same address. If WinDbg
+doesn't answer at `127.0.0.1`, give the client this machine's own address instead. Between the relays, ssh's TCP
+retransmits instead of dropping, so a lossy link shows up as delay, not as lost datagrams. Stopping either relay, or the
+ssh session, ends the other; start the client again to resume.
+
 The bridge:
 
 - **attaches** within about a second of KDNET starting, and logs `attached to the shared area at gfn ...`;
@@ -182,6 +214,7 @@ before enabling the new DLL if you want to restore the PV console. It cannot rec
 ## Development
 
 - Bridge tests run anywhere with CFFI installed, without Xen: `python -I scripts/test_xenkd_bridge.py`.
+- Relay tests need only loopback UDP: `python -I scripts/test_xenkd_relay.py`.
 - Copy the scissored section of `xenkd/xenkd_shm.h` verbatim into the bridge's unindented `SHM_CDEF`. It contains
   declarations and literal integer defines directly accepted by CFFI 1.9.1. When the header is present, tests require
   the entire section to match, including comments, and compare geometry constants. Other tests retain an independent
