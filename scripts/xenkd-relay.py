@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
-"""Carry the bridge's UDP over an ssh connection, when dom0 can't reach the debugger but the debug host can reach dom0.
+"""Run the bridge over ssh, and carry its datagrams to WinDbg, when dom0 can't reach the debug host.
 
-The bridge sends KDNET's datagrams to one address, as dom0 reaches it. Here that is a relay in dom0, on its loopback. The
-relay wraps each datagram in a frame (two bytes of length, then the datagram) and writes it to its stdout, which is an ssh
-session started by the relay on the debug host. That relay unwraps the frames and sends the datagrams to WinDbg, and
-does the same for WinDbg's replies in the other direction. Datagram boundaries survive, which a plain TCP forward would
-lose. ssh doesn't need any port forwarding: the relays talk over the session's stdin and stdout.
+Runs on the debug host (Windows is fine), with WinDbg listening on <port>, and starts xenkd-bridge.py in dom0:
 
-On the debug host (Windows is fine), with WinDbg listening on <port>, and this script copied to dom0 with LF endings:
+    python xenkd-relay.py 127.0.0.1:<port> -- ssh root@dom0 /root/xenkd-bridge.py <domain> -
 
-    python xenkd-relay.py client 127.0.0.1:<port> -- ssh root@dom0 python3 /root/xenkd-relay.py server
+Everything after "--" is the command that starts the bridge. It can be any program that connects its stdin and stdout to
+the bridge's, such as ssh with an identity file or through a jump host. The bridge's last argument, "-", makes it use
+them instead of a UDP socket. ssh doesn't need any port forwarding.
 
-In dom0, the bridge talks to the relay as if it were the debugger. The bridge's own socket must not use the relay's port
-(it defaults to the debugger's), hence --local-port:
+ssh carries a stream of bytes, which doesn't keep the boundaries between datagrams, as KDNET needs. So each datagram
+follows its length (two bytes, big-endian), which is why netcat can't replace this script.
 
-    xenkd-bridge.py <domain> 127.0.0.1:5365 --local-port <port>
-
-Everything after "--" is the command that starts the dom0 end. It can be any program that connects its stdin and stdout
-to "xenkd-relay.py server" in dom0, such as ssh with an identity file or through a jump host. The command's stderr is
-the relays' log. A failed ssh, or either relay exiting, stops the other.
+The command's stderr is the bridge's log. The relay exits when the command does, and the other way around.
 """
 
 import argparse
@@ -31,11 +25,11 @@ from typing import BinaryIO, List, Optional, Tuple
 
 Address = Tuple[str, int]
 
-# What a frame's two-byte length can hold, and so the largest datagram.
+# What a frame's two-byte length can hold, and so the largest datagram. The bridge has the other end (STREAM_HEADER
+# there): keep the two the same.
 MAX_DATAGRAM = 0xFFFF
 FRAME_HEADER = struct.Struct("!H")
-DEFAULT_LISTEN = "127.0.0.1:5365"
-# How often a relay's UDP thread looks up from recvfrom to see whether it should stop.
+# How often the UDP thread looks up from recvfrom to see whether it should stop.
 POLL_SECONDS = 0.2
 
 
@@ -93,11 +87,9 @@ class Notice:
 
 
 class Relay:
-    """Pass datagrams between a UDP socket and a stream of frames, until the stream ends.
+    """Pass datagrams between the debugger, over a UDP socket, and the bridge, over a stream, until the stream ends.
 
-    The peer is where datagrams from the stream go, and the only source accepted on the socket. With learn_peer it's
-    whoever sent the last datagram, and is unknown until one arrives: that is the bridge, which this relay can't be told
-    the port of, as it may change between runs. It's a loopback socket, so only dom0's own processes can be that peer.
+    The debugger's address is where datagrams from the stream go, and the only source accepted on the socket.
     """
 
     def __init__(
@@ -105,22 +97,17 @@ class Relay:
         sock: socket.socket,
         reader: BinaryIO,
         writer: BinaryIO,
-        peer: Optional[Address],
-        learn_peer: bool,
+        debugger: Address,
         verbose: bool = False,
     ) -> None:
         self.sock = sock
         self.reader = reader
         self.writer = writer
-        self.peer = peer
-        self.learn_peer = learn_peer
+        self.debugger = debugger
         self.verbose = verbose
         self.stopping = threading.Event()
-        self.unreachable = Notice("the peer isn't listening")
-        self.no_peer = Notice(
-            "dropping frames: no datagram has arrived yet to say where to send them"
-        )
-        self.stranger = Notice("dropping datagrams from a source that isn't the peer")
+        self.unreachable = Notice("the debugger isn't listening")
+        self.stranger = Notice("dropping datagrams that aren't from the debugger")
 
     def run(self) -> None:
         """Relay until the stream ends. The caller owns the socket, and closes it."""
@@ -147,16 +134,12 @@ class Relay:
                 continue
             except OSError:
                 return
-            if self.learn_peer:
-                if source != self.peer:
-                    log("talking to %s:%d" % source)
-                    self.peer = source
-            elif source != self.peer:
+            if source != self.debugger:
                 self.stranger.raised("%s:%d" % source)
                 continue
             self.unreachable.cleared()
             if self.verbose:
-                log("%d bytes from %s:%d" % ((len(datagram),) + source))
+                log("debugger > bridge: %d bytes" % len(datagram))
             try:
                 write_frame(self.writer, datagram)
             except (OSError, ValueError):
@@ -169,98 +152,62 @@ class Relay:
             if datagram is None:
                 log("the stream ended")
                 return
-            if self.peer is None:
-                self.no_peer.raised("%d bytes" % len(datagram))
-                continue
-            self.no_peer.cleared()
             if self.verbose:
-                log("%d bytes to %s:%d" % ((len(datagram),) + self.peer))
+                log("bridge > debugger: %d bytes" % len(datagram))
             try:
-                self.sock.sendto(datagram, self.peer)
+                self.sock.sendto(datagram, self.debugger)
             except OSError as e:
                 self.unreachable.raised(e)
-                continue
 
 
-def resolve(address: Address, what: str) -> Address:
-    try:
-        return socket.gethostbyname(address[0]), address[1]
-    except OSError as e:
-        raise SystemExit("bad %s address %s: %s" % (what, address[0], e))
-
-
-def bind(address: Address, what: str) -> socket.socket:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.bind(address)
-    except OSError as e:
-        sock.close()
-        raise SystemExit(
-            "cannot listen on udp %s:%d for %s: %s" % (address + (what, e))
-        )
-    return sock
-
-
-def run_server(args: argparse.Namespace) -> int:
-    """The dom0 end: the bridge's debugger, with the stream on stdin and stdout."""
-    listen = resolve(args.listen, "listen")
-    sock = bind(listen, "the bridge")
-    log("waiting for the bridge to send to udp %s:%d" % listen)
-    # Nothing else may be written to stdout: it's the stream.
-    with sock:
-        Relay(
-            sock,
-            sys.stdin.buffer,
-            sys.stdout.buffer,
-            peer=None,
-            learn_peer=True,
-            verbose=args.verbose,
-        ).run()
-    return 0
-
-
-def run_client(args: argparse.Namespace) -> int:
-    """The debug host's end: WinDbg's address, with the stream on a command's stdin and stdout."""
-    debugger = resolve(args.debugger, "debugger")
+def open_socket(debugger: Address, local_port: int) -> socket.socket:
     # Only loopback needs to be reachable when WinDbg is on this machine at 127.0.0.1. Otherwise its replies come to
     # whichever address it sees us at.
     local_ip = "127.0.0.1" if debugger[0].startswith("127.") else "0.0.0.0"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((local_ip, local_port))
+    except OSError as e:
+        sock.close()
+        raise SystemExit("cannot use udp %s:%d: %s" % (local_ip, local_port, e))
+    return sock
+
+
+def run(args: argparse.Namespace) -> int:
+    """Start the command, and relay between it and the debugger until it ends. Returns the exit status."""
+    try:
+        debugger = socket.gethostbyname(args.debugger[0]), args.debugger[1]
+    except OSError as e:
+        raise SystemExit("bad debugger address %s: %s" % (args.debugger[0], e))
     local_port = args.local_port or default_local_port(debugger[1])
-    sock = bind((local_ip, local_port), "the debugger")
+    sock = open_socket(debugger, local_port)
     log(
         "sending to the debugger at %s:%d from udp port %d" % (debugger + (local_port,))
     )
-    command = args.command
-    log("running: %s" % " ".join(command))
+    log("running: %s" % " ".join(args.command))
     try:
         process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            args.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
     except OSError as e:
         sock.close()
-        raise SystemExit("cannot run %s: %s" % (command[0], e))
+        raise SystemExit("cannot run %s: %s" % (args.command[0], e))
     assert process.stdin is not None and process.stdout is not None
     try:
         with sock:
-            Relay(
-                sock,
-                process.stdout,
-                process.stdin,
-                peer=debugger,
-                learn_peer=False,
-                verbose=args.verbose,
-            ).run()
+            Relay(sock, process.stdout, process.stdin, debugger, args.verbose).run()
     except KeyboardInterrupt:
         log("stopping")
     finally:
         stop_process(process)
-    status = process.returncode
-    if status:
-        log("the command exited with status %d" % status)
-    return 1 if status else 0
+    if process.returncode:
+        log("the command exited with status %d" % process.returncode)
+        return 1
+    return 0
 
 
 def stop_process(process: "subprocess.Popen[bytes]") -> None:
+    """End the bridge by closing its stdin, and give it time to let go of the guest before resorting to more."""
     for stream in (process.stdin, process.stdout):
         try:
             if stream is not None:
@@ -268,7 +215,7 @@ def stop_process(process: "subprocess.Popen[bytes]") -> None:
         except OSError:
             pass
     try:
-        process.wait(2)
+        process.wait(5)
     except subprocess.TimeoutExpired:
         process.terminate()
         try:
@@ -294,46 +241,19 @@ def parse_address(text: str) -> Address:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     summary, _, details = (__doc__ or "").partition("\n\n")
     parser = argparse.ArgumentParser(
+        usage="%(prog)s [-h] [--local-port PORT] [-v] HOST:PORT -- COMMAND...",
         description=summary,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=details,
     )
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="log every datagram passed in either direction",
-    )
-    modes = parser.add_subparsers(dest="mode", metavar="{server,client}")
-    modes.required = True
-    server = modes.add_parser(
-        "server",
-        parents=[common],
-        help="the dom0 end, run by the client's command; the stream is its stdin and stdout",
-    )
-    server.add_argument(
-        "--listen",
-        type=parse_address,
-        default=parse_address(DEFAULT_LISTEN),
-        metavar="HOST:PORT",
-        help="where the bridge sends to, as its debugger argument (default: %s)"
-        % DEFAULT_LISTEN,
-    )
-    client = modes.add_parser(
-        "client",
-        parents=[common],
-        help="the debug host's end: run the command that starts the server, and"
-        " forward to the debugger",
-    )
-    client.add_argument(
+    parser.add_argument(
         "debugger",
         type=parse_address,
         metavar="HOST:PORT",
         help="where WinDbg listens, as this machine reaches it: the only address the"
-        " client sends to and accepts datagrams from",
+        " relay sends to and accepts datagrams from",
     )
-    client.add_argument(
+    parser.add_argument(
         "--local-port",
         type=int,
         metavar="PORT",
@@ -341,24 +261,26 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         " one). It stays the same across restarts, so that WinDbg keeps seeing the"
         " target at the same address",
     )
-    client.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        metavar="-- COMMAND",
-        help="the command that runs 'xenkd-relay.py server' in dom0, such as ssh",
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="log every datagram passed in either direction",
     )
-    args = parser.parse_args(argv)
-    if args.mode == "client" and args.command[:1] == ["--"]:
-        args.command = args.command[1:]
-    if args.mode == "client" and not args.command:
-        parser.error("client: give the command that starts the server after --")
+    # Split off the command first: argparse would take our own options after HOST:PORT for a part of it.
+    if argv is None:
+        argv = sys.argv[1:]
+    end = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:end])
+    args.command = argv[end + 1 :]
+    if not args.command:
+        parser.error("give the command that starts the bridge after --")
     return args
 
 
 def main() -> None:
-    args = parse_args()
     try:
-        status = run_server(args) if args.mode == "server" else run_client(args)
+        status = run(parse_args())
     except KeyboardInterrupt:
         status = 0
     sys.exit(status)

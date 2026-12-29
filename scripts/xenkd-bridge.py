@@ -8,6 +8,10 @@ really runs is the second argument. Attach with `windbg -k net:port=<port>,key=<
 
 The bridge follows the domain across reboots, and can be restarted without losing the debug session.
 
+If dom0 can't reach the debugger, but the debug host can reach dom0 over ssh, give "-" as the debugger, and let
+xenkd-relay.py start the bridge from the debug host. The datagrams then go over the bridge's stdin and stdout, and it
+exits with the ssh session.
+
 Run in dom0 as root. Needs CFFI 1.9.1 or later, xenstore-read, xenstore-list, libxenforeignmemory, libxendevicemodel
 and libxenevtchn.
 """
@@ -96,6 +100,12 @@ PROXY_MAC = b"\x02\x00\x00\x6b\x64\x00"
 # addressing never assigns (RFC 3927): Windows can't give itself this address.
 DEFAULT_DESTINATION = "169.254.0.1:5364"
 
+# On stdin and stdout, each datagram follows its length. xenkd-relay.py has the other end: keep the two the same.
+STREAM_HEADER = struct.Struct("!H")
+# How much to hold while stdout is stalled, before dropping datagrams: a full TX ring fits. More would only fill up with
+# stale retransmissions.
+STREAM_BUFFER = 65536
+
 
 def log(message: str) -> None:
     try:
@@ -125,6 +135,8 @@ def query(*command: str) -> Optional[str]:
     """Run a command, and return its output, or None if it fails or prints nothing."""
     result = subprocess.run(
         command,
+        # Ours may be the stream to the debugger.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         universal_newlines=True,
@@ -177,6 +189,27 @@ def resolve_domain(domain: str, key: str) -> str:
         )
     log("following domain %s by its %s %s" % (domain, what, value))
     return value
+
+
+def claim_domain(value: str) -> Optional[socket.socket]:
+    """Fail if another bridge follows the domain with this UUID or name, as two would fight over the guest's rings. An
+    ssh connection that died without a word can leave one behind. The claim holds until the returned socket closes."""
+    if sys.platform == "win32":
+        # Only the tests run there.
+        return None
+    claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    # An abstract address: it leaves no file, and goes away with the process. Hashed to fit, whatever the name.
+    digest = hashlib.sha256(os.fsencode(value)).hexdigest()
+    try:
+        claim.bind("\0xenkd-bridge-" + digest)
+    except OSError as e:
+        claim.close()
+        if e.errno != errno.EADDRINUSE:
+            raise
+        raise SystemExit(
+            "another bridge is already following domain %s: stop it first" % value
+        )
+    return claim
 
 
 def kdnet_mac(smbios_uuid: str) -> bytes:
@@ -1037,8 +1070,81 @@ def checksum(data: bytes) -> int:
     return ~total & 0xFFFF
 
 
+class StreamEnded(Exception):
+    """The other end of the debugger's stream is gone, and the bridge has to exit."""
+
+
+class DatagramStream:
+    """The debugger's datagrams over a pair of pipes, with the methods of a non-blocking connected socket that the
+    bridge uses.
+
+    Neither direction may block, as the bridge also completes the guest's I/O requests: waiting for a stalled ssh would
+    stop a vCPU. Like UDP, it drops what can't be sent.
+    """
+
+    def __init__(self, reader: int, writer: int) -> None:
+        self.reader, self.writer = reader, writer
+        os.set_blocking(reader, False)
+        os.set_blocking(writer, False)
+        # The part of a frame read so far.
+        self.received = bytearray()
+        # What the pipe didn't take yet: always the end of a frame, then whole frames.
+        self.unsent = bytearray()
+        self.stalled = DropCounter("the stream to the debugger is stalled")
+
+    def fileno(self) -> int:
+        """For select(), when reading."""
+        return self.reader
+
+    def recv(self, size: int) -> bytes:
+        """Return the next datagram, or raise BlockingIOError until all of it is there. size is a socket's, and unused:
+        a frame's length limits it already."""
+        while True:
+            wanted = STREAM_HEADER.size
+            if len(self.received) >= wanted:
+                wanted += STREAM_HEADER.unpack_from(self.received)[0]
+                if len(self.received) == wanted:
+                    datagram = bytes(self.received[STREAM_HEADER.size :])
+                    self.received.clear()
+                    return datagram
+            # Never read past this frame: select() reports what's left in the pipe, but not what we'd keep here.
+            try:
+                chunk = os.read(self.reader, wanted - len(self.received))
+            except BlockingIOError:
+                raise
+            except OSError as e:
+                raise StreamEnded(str(e))
+            if not chunk:
+                raise StreamEnded("end of file")
+            self.received += chunk
+
+    def send(self, datagram: bytes) -> None:
+        """Send a datagram, now or from flush(), or drop it if too much is waiting already."""
+        frame = STREAM_HEADER.pack(len(datagram)) + datagram
+        if len(self.unsent) + len(frame) > STREAM_BUFFER:
+            self.stalled.drop()
+            return
+        self.unsent += frame
+        self.flush()
+
+    def flush(self) -> None:
+        """Write what the pipe takes. To be called again once it's writable, while there's something unsent."""
+        while self.unsent:
+            try:
+                written = os.write(self.writer, self.unsent)
+            except BlockingIOError:
+                return
+            except OSError as e:
+                raise StreamEnded(str(e))
+            del self.unsent[:written]
+
+    def close(self) -> None:
+        """Nothing to do: stdin and stdout close as the process exits."""
+
+
 class UdpProxy:
-    """Stand in for KDNET's network: answer its ARP and carry its UDP traffic over a dom0 socket.
+    """Stand in for KDNET's network: answer its ARP and carry its UDP traffic over a dom0 socket, or over stdin and
+    stdout.
 
     Restarting the bridge mustn't break a debug session, so the socket uses a fixed port: WinDbg keeps seeing the target
     at the same address. A restarted bridge knows the debugger's addresses from the command line (where it runs, and
@@ -1047,7 +1153,7 @@ class UdpProxy:
     """
 
     # Set by open_socket(), before any traffic.
-    socket: socket.socket
+    socket: Union[socket.socket, DatagramStream]
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -1078,17 +1184,24 @@ class UdpProxy:
         else:
             log("talking to any guest address")
         # Where the debugger really is, independent of where the guest thinks it is. Resolved once, so that DNS can't
-        # move it during a session.
-        try:
-            ip = socket.inet_aton(socket.gethostbyname(args.debugger[0]))
-        except OSError as e:
-            raise SystemExit("bad debugger address %s: %s" % (args.debugger[0], e))
-        self.debugger: Address = (socket.inet_ntoa(ip), args.debugger[1])
+        # move it during a session. None if it's at the other end of stdin and stdout.
+        self.debugger: Optional[Address] = None
+        self.debugger_name = "stdout"
+        if args.debugger is not None:
+            try:
+                ip = socket.inet_aton(socket.gethostbyname(args.debugger[0]))
+            except OSError as e:
+                raise SystemExit("bad debugger address %s: %s" % (args.debugger[0], e))
+            self.debugger = (socket.inet_ntoa(ip), args.debugger[1])
+            self.debugger_name = "%s:%d" % self.debugger
         self.refused = DropCounter("the debugger isn't listening")
 
     def open_socket(self) -> None:
         """Talk to the debugger from a fixed port, so that a restarted bridge keeps its address. The socket is
         connected: the kernel drops datagrams from anyone else before they reach the bridge, or the guest."""
+        if self.debugger is None:
+            self.open_stream()
+            return
         debugger_ip, debugger_port = self.debugger
         port = self.args.local_port or debugger_port
         # No SO_REUSEADDR: UDP has no TIME_WAIT, so a restarted bridge rebinds right away without it, and with it a
@@ -1108,6 +1221,20 @@ class UdpProxy:
             "talking to the debugger at %s:%d from dom0 udp port %d"
             % (debugger_ip, debugger_port, port)
         )
+
+    def open_stream(self) -> None:
+        """Talk to the debugger through whoever started the bridge."""
+        reader, writer = sys.stdin.fileno(), sys.stdout.fileno()
+        if os.isatty(reader) or os.isatty(writer):
+            raise SystemExit(
+                'with "-" as the debugger, stdin and stdout carry its datagrams, and can\'t'
+                " be a terminal: start the bridge with xenkd-relay.py"
+            )
+        self.socket = DatagramStream(reader, writer)
+        # The log goes over the same ssh connection, and mustn't block either: log() loses what can't be written.
+        if not os.isatty(sys.stderr.fileno()):
+            os.set_blocking(sys.stderr.fileno(), False)
+        log("talking to the debugger over stdin and stdout")
 
     @staticmethod
     def check_udp(frame: bytes, header_length: int, length: int) -> Optional[str]:
@@ -1167,14 +1294,13 @@ class UdpProxy:
         if guest != (self.guest_mac, self.guest_ip, self.guest_port):
             self.guest_mac, self.guest_ip, self.guest_port = guest
             log(
-                "guest %s:%d talks to %s:%d, forwarding to %s:%d"
+                "guest %s:%d talks to %s:%d, forwarding to %s"
                 % (
                     socket.inet_ntoa(self.guest_ip),
                     self.guest_port,
                     socket.inet_ntoa(self.host_ip),
                     self.host_port,
-                    self.debugger[0],
-                    self.debugger[1],
+                    self.debugger_name,
                 )
             )
         try:
@@ -1274,6 +1400,8 @@ class Bridge:
         # What identifies a domain across reboots: its UUID with XAPI, its name with xl (see the module's docstring).
         self.key = "vm" if os.path.exists(XAPI_INVENTORY) else "name"
         self.domain = Domain(self.key, resolve_domain(args.domain, self.key))
+        # Held until the process exits.
+        self.claim = claim_domain(self.domain.value)
         self.proxy = UdpProxy(args)
         # Should the rest fail, the socket closes as the process exits: nothing of it outlives the bridge.
         self.proxy.open_socket()
@@ -1330,11 +1458,17 @@ class Bridge:
 
     def serve(self) -> None:
         """Wait for the debugger, an I/O request or the next poll (no wait while spinning), and pass frames along."""
-        readers: List[Union[int, socket.socket]] = [self.proxy.socket]
+        debugger = self.proxy.socket
+        readers: List[Union[int, socket.socket, DatagramStream]] = [debugger]
         if self.server is not None:
             readers.append(self.server.fd)
+        writers: List[int] = []
+        if isinstance(debugger, DatagramStream) and debugger.unsent:
+            writers.append(debugger.writer)
         timeout = self.link.timeout(self.domain.time_to_poll())
-        readable = select.select(readers, [], [], timeout)[0]
+        readable, writable, _ = select.select(readers, writers, [], timeout)
+        if isinstance(debugger, DatagramStream) and writable:
+            debugger.flush()
         if self.server is not None and self.server.fd in readable:
             try:
                 self.server.service(self.link)
@@ -1350,7 +1484,7 @@ class Bridge:
                 log("guest > proxy: %s" % describe_frame(frame))
             for reply in self.proxy.from_guest(frame):
                 self.send_to_guest(reply)
-        if self.proxy.socket in readable:
+        if debugger in readable:
             for frame in self.proxy.from_debugger():
                 self.send_to_guest(frame)
 
@@ -1372,6 +1506,11 @@ def parse_address(text: str) -> Address:
     return host, int(port)
 
 
+def parse_debugger(text: str) -> Optional[Address]:
+    """The debugger's address, or None for stdin and stdout."""
+    return None if text == "-" else parse_address(text)
+
+
 def parse_io_port(text: str) -> int:
     try:
         port = int(text, 0)
@@ -1384,7 +1523,7 @@ def parse_io_port(text: str) -> int:
     return port
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     # The docstring's first paragraph comes before the options in --help, the rest after. python -OO strips it.
     summary, _, details = (__doc__ or "").partition("\n\n")
     parser = argparse.ArgumentParser(
@@ -1399,10 +1538,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "debugger",
-        type=parse_address,
+        type=parse_debugger,
         metavar="HOST:PORT",
         help="where the debugger runs, as dom0 reaches it: the only address the bridge"
-        " sends to and accepts datagrams from",
+        ' sends to and accepts datagrams from. Or "-", when started by xenkd-relay.py on'
+        " the debug host, to exchange datagrams over stdin and stdout",
     )
     parser.add_argument(
         "--guest-ip",
@@ -1448,11 +1588,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="log every frame passed in either direction",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.debugger is None and args.local_port is not None:
+        parser.error(
+            '--local-port: there\'s no UDP port in dom0 when the debugger is "-"'
+        )
+    return args
 
 
 def main() -> None:
-    """Run the bridge until a signal asks it to stop, then release everything."""
+    """Run the bridge until a signal asks it to stop, or the debugger's stream ends, then release everything."""
     args = parse_args()
     stop_requested = False
 
@@ -1474,6 +1619,9 @@ def main() -> None:
             while not stop_requested:
                 bridge.follow_domain()
                 bridge.serve()
+        except StreamEnded as e:
+            # Only raised between operations, when passing datagrams along.
+            log("stopping, as the stream to the debugger ended: %s" % e)
         finally:
             bridge.close()
     except (OSError, AttributeError) as e:

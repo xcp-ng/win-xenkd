@@ -119,9 +119,9 @@ Copy [scripts/xenkd-bridge.py](scripts/xenkd-bridge.py) to dom0 (with LF line en
 ```
 
 or, with PyPy, `pypy3 xenkd-bridge.py <domain> <debug host>:<port>`. The second argument is where WinDbg runs, as dom0
-reaches it.
+reaches it; if dom0 can't reach it, [see below](#when-dom0-cant-reach-the-debugger).
 
-The bridge follows the domain across reboots, which change its domid:
+Only one bridge can follow a domain at a time. It follows the domain across reboots, which change its domid:
 
 - **with XAPI** (XenServer, XCP-ng, detected by `/etc/xensource-inventory`), by its UUID, since names can repeat;
 - **with xl**, by its name, since `xl create` gives the domain a new UUID unless its config sets one.
@@ -158,35 +158,41 @@ before they reach the bridge or the guest.
 
 ### When dom0 can't reach the debugger
 
-If you reach dom0 over ssh or a VPN, but dom0 can't connect back to you, [scripts/xenkd-relay.py](scripts/xenkd-relay.py)
-carries the bridge's UDP over the ssh session. ssh can't forward UDP, and a plain TCP forward would lose the datagram
-boundaries: the relay frames each datagram (two bytes of length, then the datagram) and sends the frames over ssh's stdin
-and stdout. It needs no port forwarding, and is written for Python 3.6 on both ends (stdlib only), Windows included.
+If you reach dom0 over ssh or a VPN, but dom0 can't connect back to you, start the bridge from the debug host with
+[scripts/xenkd-relay.py](scripts/xenkd-relay.py). The bridge then talks to WinDbg over the ssh session instead of a UDP
+socket:
 
 ```
-debug host                                          dom0
-WinDbg ── UDP ── relay client ══ ssh (stdio) ══ relay server ── UDP ── xenkd-bridge.py
+debug host                                      dom0
+WinDbg ── UDP ── xenkd-relay.py ══ ssh (stdio) ══ xenkd-bridge.py
 ```
 
-Copy `xenkd-relay.py` to dom0 (with LF endings), then on the debug host, with WinDbg listening on `<port>` as above:
+With `xenkd-bridge.py` in dom0 as above (executable, with LF endings), and WinDbg listening on `<port>`, run this on the
+debug host:
 
 ```
-python xenkd-relay.py client 127.0.0.1:<port> -- ssh root@dom0 python3 /root/xenkd-relay.py server
+python3 xenkd-relay.py 127.0.0.1:<port> -- ssh root@dom0 python3 /root/xenkd-bridge.py <domain> -
 ```
 
-The client starts whatever follows `--`, which can be any ssh command (an identity file, a jump host...), and uses its
-stdin and stdout as the stream. Its stderr shows both relays' logs. The bridge, in dom0, takes the relay's loopback
-address as its debugger. It needs `--local-port`, as its own socket would take the relay's port by default:
+The relay runs whatever follows `--`, which can be any ssh command (an identity file, a jump host...). The `-` at the
+end takes the place of WinDbg's address, and has the bridge use its stdin and stdout. The bridge's other options work as
+usual, except `--local-port`, and its log shows up in the relay's terminal. The relay only needs Python 3.6 or later,
+Windows included, and no port forwarding.
 
-```
-xenkd-bridge.py <domain> 127.0.0.1:5365 --local-port <port>
-```
+ssh carries a stream of bytes, without the boundaries between datagrams that KDNET needs. Each datagram is therefore
+sent after its length (two bytes, big-endian), which is why netcat can't replace the relay. ssh's TCP also retransmits
+instead of dropping, so a lossy link shows up as delay. If ssh stalls, the bridge drops datagrams rather than wait.
 
-`5365` is the relay server's `--listen` default. The client sends to WinDbg from UDP port `<port>` plus one, which
-`--local-port` on the client changes. Keep it fixed so that WinDbg sees a restarted relay at the same address. If WinDbg
-doesn't answer at `127.0.0.1`, give the client this machine's own address instead. Between the relays, ssh's TCP
-retransmits instead of dropping, so a lossy link shows up as delay, not as lost datagrams. Stopping either relay, or the
-ssh session, ends the other; start the client again to resume.
+The relay sends to WinDbg from UDP port `<port>` plus one, which its `--local-port` changes. Keep it fixed so that
+WinDbg sees a restarted relay at the same address. If WinDbg doesn't answer at `127.0.0.1`, give the relay this
+machine's own address instead.
+
+The bridge exits when the ssh session ends, and the relay when the bridge does; run the command again to resume. If the
+connection dies without dom0 noticing, the old bridge stays until sshd gives up on it (see its `ClientAliveInterval`),
+and a new one refuses to start: `another bridge is already following domain ...`. Stop the old one with
+`ssh root@dom0 pkill -f xenkd-bridge.py`, which stops every bridge in that dom0.
+
+### What to expect
 
 The bridge:
 

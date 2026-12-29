@@ -7,6 +7,7 @@ Run with `python3 test_xenkd_bridge.py` from anywhere.
 
 import errno
 import importlib.util
+import io
 import os
 import random
 import re
@@ -934,6 +935,26 @@ class ShutdownTest(unittest.TestCase):
                 handlers[bridge.signal.SIGHUP], handlers[bridge.signal.SIGINT]
             )
 
+    def test_end_of_the_stream_closes_the_bridge(self):
+        calls = []
+
+        def serve(this):
+            calls.append("serve")
+            raise bridge.StreamEnded("end of file")
+
+        patches = mock.patch.multiple(
+            bridge.Bridge,
+            __init__=lambda this, args: None,
+            follow_domain=lambda this: calls.append("follow_domain"),
+            serve=serve,
+            close=lambda this: calls.append("close"),
+        )
+        signals = mock.patch.object(bridge.signal, "signal")
+        args = mock.patch.object(bridge, "parse_args")
+        with patches, signals, args, mock.patch.object(bridge, "log"):
+            bridge.main()
+        self.assertEqual(calls, ["follow_domain", "serve", "close"])
+
 
 class FakeXenstore:
     """xenstore-list and xenstore-read over a dict of paths, standing in for bridge.query."""
@@ -1212,6 +1233,24 @@ class FilterTest(unittest.TestCase):
         )
         self.assertEqual(proxy.from_debugger(), [])
 
+    def test_stream_replaces_the_socket(self):
+        proxy = self.make_proxy(debugger=None)
+        proxy.from_guest(self.guest_frame(self.GUEST))
+        self.assertEqual(proxy.sent, [b"hello"])
+        opened = mock.patch.object(proxy, "open_stream")
+        with opened as open_stream, mock.patch.object(bridge.socket, "socket") as udp:
+            proxy.open_socket()
+        open_stream.assert_called_once_with()
+        udp.assert_not_called()
+
+    def test_stream_refuses_a_terminal(self):
+        proxy = self.make_proxy(debugger=None)
+        std = types.SimpleNamespace(fileno=lambda: 0)
+        with mock.patch.multiple(bridge.sys, stdin=std, stdout=std):
+            with mock.patch.object(bridge.os, "isatty", return_value=True):
+                with self.assertRaises(SystemExit):
+                    proxy.open_socket()
+
     def test_ignores_other_hosts(self):
         proxy = self.make_proxy()
         proxy.from_guest(self.guest_frame(self.OTHER))
@@ -1253,6 +1292,199 @@ class FilterTest(unittest.TestCase):
         proxy.from_guest(self.guest_frame(self.OTHER))
         self.assertEqual(proxy.sent, [b"hello"])
         self.assertEqual(proxy.guest_ip, self.OTHER)
+
+
+class FakePipes:
+    """os.read and os.write on two non-blocking pipes, one each way."""
+
+    READER, WRITER = 100, 101
+
+    def __init__(self, capacity=1 << 20):
+        self.incoming, self.outgoing = b"", b""
+        self.capacity = capacity
+        self.ended = False
+
+    def read(self, fd, size):
+        assert fd == self.READER and size > 0
+        data, self.incoming = self.incoming[:size], self.incoming[size:]
+        if not data and not self.ended:
+            raise BlockingIOError
+        return data
+
+    def write(self, fd, data):
+        assert fd == self.WRITER
+        if self.ended:
+            raise BrokenPipeError
+        taken = bytes(data[: self.capacity - len(self.outgoing)])
+        if not taken:
+            raise BlockingIOError
+        self.outgoing += taken
+        return len(taken)
+
+
+def stream_frame(datagram):
+    # Independent of STREAM_HEADER.
+    return bytes([len(datagram) >> 8, len(datagram) & 0xFF]) + datagram
+
+
+class DatagramStreamTest(unittest.TestCase):
+    def open(self, **options):
+        pipes = FakePipes(**options)
+        patcher = mock.patch.multiple(
+            bridge.os, read=pipes.read, write=pipes.write, set_blocking=mock.DEFAULT
+        )
+        self.set_blocking = patcher.start()["set_blocking"]
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(bridge, "log")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return pipes, bridge.DatagramStream(pipes.READER, pipes.WRITER)
+
+    def receive_all(self, stream):
+        datagrams = []
+        while True:
+            try:
+                datagrams.append(stream.recv(65535))
+            except BlockingIOError:
+                return datagrams
+
+    def test_never_blocks(self):
+        self.open()
+        self.set_blocking.assert_has_calls(
+            [mock.call(FakePipes.READER, False), mock.call(FakePipes.WRITER, False)]
+        )
+
+    def test_boundaries_survive_both_ways(self):
+        datagrams = [b"a", b"", b"bc" * 700, b"x" * 65535, b"\0\0"]
+        for size in (1, 2, 3, 1000, 1 << 20):
+            pipes, stream = self.open()
+            data = b"".join(map(stream_frame, datagrams))
+            got = []
+            # However the stream is cut up.
+            for start in range(0, len(data), size):
+                pipes.incoming += data[start : start + size]
+                got += self.receive_all(stream)
+            self.assertEqual(got, datagrams)
+
+        pipes, stream = self.open()
+        for datagram in datagrams[:3]:
+            stream.send(datagram)
+        self.assertEqual(pipes.outgoing, b"".join(map(stream_frame, datagrams[:3])))
+
+    def test_leaves_the_next_frame_in_the_pipe(self):
+        # Where select() still reports it, when the caller stops at a full RX ring.
+        pipes, stream = self.open()
+        pipes.incoming = stream_frame(b"one") + stream_frame(b"two")
+        self.assertEqual(stream.recv(65535), b"one")
+        self.assertEqual(pipes.incoming, stream_frame(b"two"))
+        self.assertEqual(stream.received, b"")
+
+    def test_stalled_pipe_drops_whole_frames(self):
+        pipes, stream = self.open(capacity=1000)
+        datagrams = [bytes([number]) * 1400 for number in range(60)]
+        for datagram in datagrams:
+            stream.send(datagram)
+        self.assertLessEqual(len(stream.unsent), bridge.STREAM_BUFFER)
+        self.assertGreater(stream.stalled.count, 0)
+
+        # Once the pipe drains, what was kept comes out whole and in order.
+        while stream.unsent:
+            pipes.capacity += 777
+            stream.flush()
+        kept = datagrams[: len(datagrams) - stream.stalled.count]
+        self.assertEqual(pipes.outgoing, b"".join(map(stream_frame, kept)))
+
+    def test_buffer_holds_a_full_ring(self):
+        _, stream = self.open(capacity=0)
+        for _ in range(TX_SLOTS):
+            stream.send(b"x" * (bridge.MAX_FRAME - 42))
+        self.assertEqual(stream.stalled.count, 0)
+
+    def test_end_of_the_stream(self):
+        pipes, stream = self.open()
+        # What arrived before the end is still passed on, but not a frame cut short.
+        pipes.incoming = stream_frame(b"last") + b"\x00\x05abc"
+        pipes.ended = True
+        self.assertEqual(stream.recv(65535), b"last")
+        with self.assertRaises(bridge.StreamEnded):
+            stream.recv(65535)
+        with self.assertRaises(bridge.StreamEnded):
+            stream.send(b"too late")
+
+    @unittest.skipIf(sys.platform == "win32", "select() needs sockets on Windows")
+    def test_bridge_serves_real_pipes(self):
+        debugger_reader, writer = os.pipe()
+        reader, debugger_writer = os.pipe()
+        for fd in (debugger_reader, writer, reader):
+            self.addCleanup(os.close, fd)
+        frames = []
+        this = bridge.Bridge.__new__(bridge.Bridge)
+        this.args = types.SimpleNamespace(verbose=False)
+        this.server = None
+        this.domain = types.SimpleNamespace(time_to_poll=lambda: 1.0)
+        this.link = types.SimpleNamespace(
+            timeout=lambda limit: limit,
+            poll=lambda: [],
+            attached=True,
+            send=frames.append,
+        )
+        stream = bridge.DatagramStream(reader, writer)
+        this.proxy = FilterTest().make_proxy(debugger=None)
+        this.proxy.socket = stream
+
+        count = RX_SLOTS + 2
+        sent = [b"%d" % number for number in range(count)]
+        os.write(debugger_writer, b"".join(map(stream_frame, sent)))
+        this.serve()
+        self.assertEqual(len(frames), RX_SLOTS)
+        # The rest was left for select() to report.
+        this.serve()
+        self.assertEqual([frame[42:] for frame in frames], sent)
+
+        # Fill the pipe until some is left over, which serve() writes once there's room.
+        while not stream.unsent:
+            stream.send(b"x" * 1000)
+        while stream.unsent:
+            os.read(debugger_reader, 65536)
+            this.serve()
+
+        os.close(debugger_writer)
+        with self.assertRaises(bridge.StreamEnded):
+            this.serve()
+
+
+class ClaimTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "abstract unix sockets")
+    def test_one_bridge_per_domain(self):
+        name = "test-%d" % os.getpid()
+        claim = bridge.claim_domain(name)
+        with self.assertRaises(SystemExit):
+            bridge.claim_domain(name)
+        bridge.claim_domain(name + "-other").close()
+        claim.close()
+        bridge.claim_domain(name).close()
+
+
+class ArgumentTest(unittest.TestCase):
+    def parse(self, *argv):
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            return bridge.parse_args(list(argv))
+
+    def test_debugger(self):
+        args = self.parse("guest", "192.0.2.7:50000", "--local-port", "50001")
+        self.assertEqual(args.debugger, ("192.0.2.7", 50000))
+        self.assertEqual(args.local_port, 50001)
+        self.assertIsNone(self.parse("guest", "-").debugger)
+        self.assertIsNone(self.parse("--fast", "guest", "-", "-v").debugger)
+
+    def test_bad_arguments(self):
+        for argv in (
+            ["guest"],
+            ["guest", "50000"],
+            ["guest", "-", "--local-port", "1"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.parse(*argv)
 
 
 if __name__ == "__main__":

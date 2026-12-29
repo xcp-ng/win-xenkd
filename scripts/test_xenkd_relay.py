@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for xenkd-relay.py: its framing, and both ends joined by pipes in one process, with loopback UDP sockets
-standing in for the bridge and WinDbg.
+"""Tests for xenkd-relay.py: its framing, and the relay between a loopback UDP socket standing in for WinDbg and pipes
+standing in for ssh and the bridge.
 
 Run with `python3 test_xenkd_relay.py` from anywhere.
 """
@@ -74,41 +74,31 @@ class FramingTests(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
-    """bridge socket <-> server relay <-> pipes <-> client relay <-> debugger socket."""
+    """debugger socket <-> relay <-> pipes, whose other end stands in for the bridge."""
 
     def setUp(self):
         patcher = mock.patch.object(relay, "log")
         self.log = patcher.start()
         self.addCleanup(patcher.stop)
 
-        self.bridge = udp_socket()
         self.debugger = udp_socket()
-        self.server_sock = udp_socket()
-        self.client_sock = udp_socket()
-        for sock in (self.bridge, self.debugger, self.server_sock, self.client_sock):
+        self.sock = udp_socket()
+        for sock in (self.debugger, self.sock):
             self.addCleanup(sock.close)
 
-        to_server_r, to_server_w = os.pipe()
-        to_client_r, to_client_w = os.pipe()
-        self.client_end = (os.fdopen(to_client_r, "rb"), os.fdopen(to_server_w, "wb"))
-        self.server_end = (os.fdopen(to_server_r, "rb"), os.fdopen(to_client_w, "wb"))
-        for stream in self.client_end + self.server_end:
+        relay_reader, bridge_writer = os.pipe()
+        bridge_reader, relay_writer = os.pipe()
+        self.relay_end = (os.fdopen(relay_reader, "rb"), os.fdopen(relay_writer, "wb"))
+        self.reader = os.fdopen(bridge_reader, "rb")
+        self.writer = os.fdopen(bridge_writer, "wb")
+        for stream in self.relay_end + (self.reader, self.writer):
             self.addCleanup(self.close_quietly, stream)
 
-        self.server = relay.Relay(
-            self.server_sock, *self.server_end, peer=None, learn_peer=True
+        self.relay = relay.Relay(
+            self.sock, *self.relay_end, debugger=self.debugger.getsockname()
         )
-        self.client = relay.Relay(
-            self.client_sock,
-            *self.client_end,
-            peer=self.debugger.getsockname(),
-            learn_peer=False,
-        )
-        self.threads = []
-        for r in (self.server, self.client):
-            thread = threading.Thread(target=r.run, daemon=True)
-            thread.start()
-            self.threads.append(thread)
+        self.thread = threading.Thread(target=self.relay.run, daemon=True)
+        self.thread.start()
         self.addCleanup(self.stop)
 
     @staticmethod
@@ -119,72 +109,73 @@ class RelayTests(unittest.TestCase):
             pass
 
     def stop(self):
-        # Closing a relay's writer ends the other's reader, which ends it, and so on.
-        self.close_quietly(self.client_end[1])
-        self.close_quietly(self.server_end[1])
-        for thread in self.threads:
-            thread.join(5)
+        self.close_quietly(self.writer)
+        self.thread.join(5)
 
     def test_bridge_to_debugger_and_back(self):
-        self.bridge.sendto(b"to windbg", self.server_sock.getsockname())
+        relay.write_frame(self.writer, b"to windbg")
         data, source = self.debugger.recvfrom(relay.MAX_DATAGRAM)
         self.assertEqual(data, b"to windbg")
-        # The debugger sees the client's socket, which it can reply to.
-        self.assertEqual(source, self.client_sock.getsockname())
+        # The debugger sees the relay's socket, which it can reply to.
+        self.assertEqual(source, self.sock.getsockname())
 
         self.debugger.sendto(b"to target", source)
-        data, source = self.bridge.recvfrom(relay.MAX_DATAGRAM)
-        self.assertEqual(data, b"to target")
-        self.assertEqual(source, self.server_sock.getsockname())
+        self.assertEqual(relay.read_frame(self.reader), b"to target")
 
     def test_boundaries_and_order_survive(self):
         datagrams = [b"a", b"", b"bc" * 700, b"d", b"\0" * 1500]
         for datagram in datagrams:
-            self.bridge.sendto(datagram, self.server_sock.getsockname())
+            relay.write_frame(self.writer, datagram)
         got = [self.debugger.recvfrom(relay.MAX_DATAGRAM)[0] for _ in datagrams]
         self.assertEqual(got, datagrams)
 
-    def test_server_follows_a_bridge_that_moves(self):
-        self.bridge.sendto(b"one", self.server_sock.getsockname())
-        self.debugger.recvfrom(relay.MAX_DATAGRAM)
-        other = udp_socket()
-        self.addCleanup(other.close)
-        other.sendto(b"two", self.server_sock.getsockname())
-        _, source = self.debugger.recvfrom(relay.MAX_DATAGRAM)
+        for datagram in datagrams:
+            self.debugger.sendto(datagram, self.sock.getsockname())
+        self.assertEqual([relay.read_frame(self.reader) for _ in datagrams], datagrams)
 
-        self.debugger.sendto(b"reply", source)
-        self.assertEqual(other.recvfrom(relay.MAX_DATAGRAM)[0], b"reply")
-
-    def test_client_ignores_anyone_but_the_debugger(self):
+    def test_ignores_anyone_but_the_debugger(self):
         stranger = udp_socket()
         self.addCleanup(stranger.close)
-        self.bridge.sendto(b"hello", self.server_sock.getsockname())
-        self.debugger.recvfrom(relay.MAX_DATAGRAM)
-
-        stranger.sendto(b"spoof", self.client_sock.getsockname())
-        self.debugger.sendto(b"real", self.client_sock.getsockname())
+        stranger.sendto(b"spoof", self.sock.getsockname())
+        self.debugger.sendto(b"real", self.sock.getsockname())
         # The bridge gets the debugger's datagram first and only: the stranger's was dropped, not just delayed.
-        self.assertEqual(self.bridge.recvfrom(relay.MAX_DATAGRAM)[0], b"real")
-        self.bridge.settimeout(0.3)
-        with self.assertRaises(socket.timeout):
-            self.bridge.recvfrom(relay.MAX_DATAGRAM)
+        self.assertEqual(relay.read_frame(self.reader), b"real")
 
-    def test_frames_before_the_bridge_is_known_are_dropped(self):
-        self.debugger.sendto(b"too early", self.client_sock.getsockname())
-        self.debugger.settimeout(0.3)
-        self.bridge.sendto(b"now", self.server_sock.getsockname())
-        self.assertEqual(self.debugger.recvfrom(relay.MAX_DATAGRAM)[0], b"now")
-        self.bridge.settimeout(0.3)
-        with self.assertRaises(socket.timeout):
-            self.bridge.recvfrom(relay.MAX_DATAGRAM)
+    def test_ends_with_the_stream(self):
+        self.close_quietly(self.writer)
+        self.thread.join(5)
+        self.assertFalse(self.thread.is_alive())
 
-    def test_the_relay_ends_with_its_stream(self):
-        self.close_quietly(self.server_end[1])
-        self.threads[1].join(5)
-        self.assertFalse(self.threads[1].is_alive())
-        self.close_quietly(self.client_end[1])
-        self.threads[0].join(5)
-        self.assertFalse(self.threads[0].is_alive())
+
+class CommandTests(unittest.TestCase):
+    """run(), with this Python as the command, in place of ssh."""
+
+    def run_command(self, code):
+        args = relay.parse_args(["127.0.0.1:50000", "--", sys.executable, "-c", code])
+        # Any free port.
+        opened = mock.patch.object(
+            relay, "open_socket", side_effect=lambda *_: udp_socket()
+        )
+        with opened, mock.patch.object(relay, "log"):
+            return relay.run(args)
+
+    def test_exits_with_the_command(self):
+        self.assertEqual(self.run_command("pass"), 0)
+        self.assertEqual(self.run_command("raise SystemExit(3)"), 1)
+
+    def test_the_command_can_clean_up(self):
+        # It closed its stdout, but gets to exit by itself once its stdin ends, rather than being killed.
+        code = "import os, sys; os.close(1); sys.stdin.read(); os._exit(0)"
+        self.assertEqual(self.run_command(code), 0)
+
+    def test_command_not_found(self):
+        args = relay.parse_args(["127.0.0.1:50000", "--", "no-such-command-here"])
+        opened = mock.patch.object(
+            relay, "open_socket", side_effect=lambda *_: udp_socket()
+        )
+        with opened, mock.patch.object(relay, "log"):
+            with self.assertRaises(SystemExit):
+                relay.run(args)
 
 
 class ArgumentTests(unittest.TestCase):
@@ -192,18 +183,25 @@ class ArgumentTests(unittest.TestCase):
         with mock.patch.object(sys, "stderr", io.StringIO()):
             return relay.parse_args(list(argv))
 
-    def test_client_command_follows_the_dashes(self):
-        args = self.parse("client", "127.0.0.1:50000", "--", "ssh", "root@dom0", "-T")
+    def test_command_follows_the_dashes(self):
+        args = self.parse("127.0.0.1:50000", "--", "ssh", "root@dom0", "-v", "--", "-")
         self.assertEqual(args.debugger, ("127.0.0.1", 50000))
-        self.assertEqual(args.command, ["ssh", "root@dom0", "-T"])
+        self.assertEqual(args.command, ["ssh", "root@dom0", "-v", "--", "-"])
+        self.assertFalse(args.verbose)
 
-    def test_client_needs_a_command(self):
-        with self.assertRaises(SystemExit):
-            self.parse("client", "127.0.0.1:50000", "--")
+    def test_options_on_either_side_of_the_address(self):
+        for argv in (
+            ["-v", "--local-port", "5", "127.0.0.1:50000"],
+            ["127.0.0.1:50000", "-v", "--local-port", "5"],
+        ):
+            args = self.parse(*(argv + ["--", "ssh"]))
+            self.assertEqual((args.verbose, args.local_port), (True, 5))
+            self.assertEqual(args.command, ["ssh"])
 
-    def test_server_defaults(self):
-        args = self.parse("server")
-        self.assertEqual(args.listen, ("127.0.0.1", 5365))
+    def test_needs_a_command(self):
+        for argv in (["127.0.0.1:50000"], ["127.0.0.1:50000", "--"]):
+            with self.assertRaises(SystemExit):
+                self.parse(*argv)
 
     def test_local_port_defaults_next_to_the_debugger(self):
         self.assertEqual(relay.default_local_port(50000), 50001)
