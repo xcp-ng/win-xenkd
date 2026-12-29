@@ -1139,7 +1139,7 @@ class DatagramStream:
             del self.unsent[:written]
 
     def close(self) -> None:
-        """Nothing to do: stdin and stdout close as the process exits."""
+        """Nothing to do: both pipes close as the process exits."""
 
 
 class UdpProxy:
@@ -1224,12 +1224,16 @@ class UdpProxy:
 
     def open_stream(self) -> None:
         """Talk to the debugger through whoever started the bridge."""
-        reader, writer = sys.stdin.fileno(), sys.stdout.fileno()
-        if os.isatty(reader) or os.isatty(writer):
+        reader, stdout = sys.stdin.fileno(), sys.stdout.fileno()
+        if os.isatty(reader) or os.isatty(stdout):
             raise SystemExit(
                 'with "-" as the debugger, stdin and stdout carry its datagrams, and can\'t'
                 " be a terminal: start the bridge with xenkd-relay.py"
             )
+        # Keep the stream to ourselves, and send anything else written to stdout to the log: a stray message, even from
+        # one of Xen's libraries, would break the framing for good. dup()'s descriptor isn't inherited by commands.
+        writer = os.dup(stdout)
+        os.dup2(sys.stderr.fileno(), stdout)
         self.socket = DatagramStream(reader, writer)
         # The log goes over the same ssh connection, and mustn't block either: log() loses what can't be written.
         if not os.isatty(sys.stderr.fileno()):

@@ -12,6 +12,7 @@ import os
 import random
 import re
 import struct
+import subprocess
 import sys
 import types
 import unittest
@@ -1250,6 +1251,31 @@ class FilterTest(unittest.TestCase):
             with mock.patch.object(bridge.os, "isatty", return_value=True):
                 with self.assertRaises(SystemExit):
                     proxy.open_socket()
+
+    def test_stray_output_stays_out_of_the_stream(self):
+        # In a process of its own, as it replaces the real stdout.
+        code = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("xenkd_bridge", sys.argv[1])
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+proxy = bridge.UdpProxy(bridge.parse_args(["domain", "-"]))
+proxy.open_socket()
+print("stray print", flush=True)
+os.write(1, b"stray write")
+proxy.socket.send(b"hello")
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-c", code, BRIDGE_PATH],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors)
+        self.assertEqual(output, b"\x00\x05hello")
+        self.assertIn(b"stray print", errors)
+        self.assertIn(b"stray write", errors)
 
     def test_ignores_other_hosts(self):
         proxy = self.make_proxy()
