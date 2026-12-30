@@ -1,5 +1,7 @@
 # xenkd
 
+**Experimental tool, not officially supported.**
+
 Fast Windows kernel debugging for Xen HVM guests, with no emulated NIC.
 
 xenkd is a [KDNET extensibility module](https://learn.microsoft.com/windows-hardware/drivers/debugger/how-to-develop-kdnet-extensibility-modules)
